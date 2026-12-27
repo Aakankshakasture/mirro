@@ -1,0 +1,87 @@
+﻿envVarGroups:
+  - name: mirro-shared
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GROQ_FALLBACK_MODEL
+        value: qwen/qwen3.8-27b
+      - key: ALLOW_DEV_SYNC
+        value: "false"
+      - key: COMPACTION_THRESHOLD
+        value: "50"
+
+services:
+  - type: web
+    name: mirro-api
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: services/api
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: mirro-shared
+
+  - type: web
+    name: mirro-sync-1
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: services/sync
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: mirro-shared
+      - key: SYNC_INSTANCE_ID
+        value: sync-1
+
+  - type: web
+    name: mirro-sync-2
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: services/sync
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: mirro-shared
+      - key: SYNC_INSTANCE_ID
+        value: sync-2
+
+  - type: web
+    name: mirro-ai-worker
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: services/ai-worker
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - fromGroup: mirro-shared
+
+  - type: web
+    name: mirro-gateway
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: services/gateway
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: API_TARGET_URL
+        sync: false
+      - key: SYNC_TARGET_URLS
+        sync: false

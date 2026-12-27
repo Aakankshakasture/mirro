@@ -1,178 +1,410 @@
+﻿import * as encoding from 'lib0/encoding';
+import * as decoding from 'lib0/decoding';
+import * as syncProtocol from 'y-protocols/sync';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as Y from 'yjs';
+import {
+  Activity, Bot, CheckCircle2, FolderKanban, History, LogOut,
+  MessageSquare, Plus, Redo2, Share2, Sparkles, Trash2, Undo2,
+} from 'lucide-react';
 
-import { useState } from 'react'
-import './App.css'
-
-type Note = {
-  id: number
-  title: string
-  text: string
-  x: number
-  y: number
-  color: string
+type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
+interface User { id: string; email: string; name: string; avatar_color: string; }
+interface Board { id: string; title: string; share_token: string; share_role: string; role?: Role; }
+interface CanvasNode { id: string; label: string; kind: 'sticky' | 'service' | 'db' | 'cache' | 'queue'; x: number; y: number; color: string; }
+interface CanvasEdge { id: string; from: string; to: string; label?: string; }
+interface CommentItem { id: string; object_id: string; body: string; resolved: boolean; created_at: string; author_name: string; avatar_color: string; }
+interface VersionItem { id: number; label: string; created_at: string; }
+interface AiJob {
+  id: string; job_type: 'cluster' | 'diagram' | 'summary' | 'critique';
+  status: 'queued' | 'processing' | 'completed' | 'failed'; progress: number; stage: string;
+  result?: { title?: string; summary?: string; nodes?: Array<{ id: string; label: string; kind: string }>; edges?: Array<{ from: string; to: string; label?: string }>; findings?: Array<{ severity: string; area: string; recommendation: string }>; };
+  error?: string;
 }
-type Shape = {
-  id: number
-  type: 'rect' | 'ellipse'
-  x: number
-  y: number
-}
 
-function App() {
-  const [notes, setNotes] = useState<Note[]>([
-    { id: 1, title: 'Welcome to Mirro!', text: 'Your ideas start here.', x: 150, y: 120, color: '#fff1a8' },
-    { id: 2, title: 'Brainstorming', text: 'What should we build today?', x: 450, y: 280, color: '#d9f5e6' },
-    { id: 3, title: 'Next steps', text: 'Collaborate. Create. Share.', x: 700, y: 100, color: '#e4ddff' },
-  ])
+const TOKEN_KEY = 'mirro_jwt';
+const uid = (p: string) => `${p}_${Math.random().toString(36).slice(2, 9)}`;
 
-  const [draggingId, setDraggingId] = useState<number | null>(null)
-  
-  const [shapes, setShapes] = useState<Shape[]>([])
-  function handleMouseDown(id: number) {
-    setDraggingId(id)
+export default function App() {
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
+  const [user, setUser] = useState<User | null>(null);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [boards, setBoards] = useState<Board[]>([]); const [activeBoardId, setActiveBoardId] = useState('');
+  const [boardRole, setBoardRole] = useState<Role>('owner');
+  const [newBoardTitle, setNewBoardTitle] = useState(''); const [shareJoinInput, setShareJoinInput] = useState('');
+  const [nodes, setNodes] = useState<CanvasNode[]>([]); const [edges, setEdges] = useState<CanvasEdge[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [connectFromId, setConnectFromId] = useState<string | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const dragOffset = useRef({ dx: 0, dy: 0 });
+  const [tab, setTab] = useState<'ai' | 'comments' | 'versions'>('ai');
+  const [comments, setComments] = useState<CommentItem[]>([]); const [commentBody, setCommentBody] = useState('');
+  const [versions, setVersions] = useState<VersionItem[]>([]); const [versionLabel, setVersionLabel] = useState('');
+  const [aiType, setAiType] = useState<'cluster' | 'diagram' | 'summary' | 'critique'>('critique');
+  const [aiPrompt, setAiPrompt] = useState('Review this system design for bottlenecks, SPOFs, and Redis/Postgres scaling.');
+  const [aiJob, setAiJob] = useState<AiJob | null>(null); const [aiBusy, setAiBusy] = useState(false);
+  const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [rttMs, setRttMs] = useState<number | null>(null);
+  const [toast, setToast] = useState('');
+  const ydocRef = useRef<Y.Doc | null>(null);
+  const undoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
+  const redoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const canEdit = boardRole === 'owner' || boardRole === 'editor';
+  const canComment = canEdit || boardRole === 'commenter';
+  const showToast = (m: string) => { setToast(m); window.setTimeout(() => setToast(''), 3000); };
+
+  const apiFetch = async (path: string, init: RequestInit = {}) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(init.headers as Record<string, string> | undefined) };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, ''); const res = await fetch(`${apiBase}${path}`, { ...init, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  };
+
+  useEffect(() => {
+    if (!token) return;
+    let alive = true;
+    (async () => {
+      try {
+        const me = await apiFetch('/auth/me'); if (!alive) return; setUser(me.user);
+        const list = await apiFetch('/boards'); if (!alive) return;
+        setBoards(list.boards || []);
+        if (list.boards?.length && !activeBoardId) setActiveBoardId(list.boards[0].id);
+      } catch { localStorage.removeItem(TOKEN_KEY); setToken(''); setUser(null); }
+    })();
+    return () => { alive = false; };
+  }, [token]);
+
+  useEffect(() => {
+  if (!token || !activeBoardId) return;
+  let disposed = false;
+  const MSG_SYNC = 0;
+  const toBuf = (u: Uint8Array) => {
+    const copy = new Uint8Array(u.byteLength);
+    copy.set(u);
+    return copy.buffer;
+  };
+
+  const ydoc = new Y.Doc(); ydocRef.current = ydoc;
+  const yNodes = ydoc.getMap<CanvasNode>('nodes'); const yEdges = ydoc.getMap<CanvasEdge>('edges');
+  const syncY = () => { if (!disposed) { setNodes(Array.from(yNodes.values())); setEdges(Array.from(yEdges.values())); } };
+  yNodes.observe(syncY); yEdges.observe(syncY);
+  apiFetch(`/boards/${activeBoardId}`).then((d) => !disposed && setBoardRole(d.role || 'viewer')).catch(() => {});
+  Promise.all([apiFetch(`/boards/${activeBoardId}/comments`), apiFetch(`/boards/${activeBoardId}/versions`)])
+    .then(([c, v]) => { if (!disposed) { setComments(c.comments || []); setVersions(v.versions || []); } }).catch(() => {});
+
+  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  const apiUrl = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, ''); const wsBase = (import.meta.env.VITE_WS_URL || (apiUrl ? apiUrl.replace(/^http/, 'ws') : `${proto}://${window.location.host}`)).replace(/\/+$/, ''); const ws = new WebSocket(`${wsBase}/ws?boardId=${encodeURIComponent(activeBoardId)}&token=${encodeURIComponent(token)}`);
+  ws.binaryType = 'arraybuffer';
+  const tStart = performance.now();
+  setWsStatus('connecting');
+
+  ws.onopen = () => {
+    if (disposed) return;
+    setWsStatus('connected');
+    setRttMs(Math.round(performance.now() - tStart));
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MSG_SYNC);
+    syncProtocol.writeSyncStep1(encoder, ydoc);
+    ws.send(toBuf(encoding.toUint8Array(encoder)));
+  };
+
+  ws.onmessage = (e) => {
+    if (disposed || !(e.data instanceof ArrayBuffer)) return;
+    const t0 = performance.now();
+    const decoder = decoding.createDecoder(new Uint8Array(e.data));
+    const msgType = decoding.readVarUint(decoder);
+    if (msgType === MSG_SYNC) {
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.readSyncMessage(decoder, encoder, ydoc, 'remote');
+      if (encoding.length(encoder) > 1 && ws.readyState === WebSocket.OPEN) {
+        ws.send(toBuf(encoding.toUint8Array(encoder)));
+      }
+      setRttMs(Math.max(1, Math.round(performance.now() - t0)));
+    }
+  };
+
+  ws.onclose = () => { if (!disposed) setWsStatus('disconnected'); };
+
+  const onUpdate = (u: Uint8Array, origin: unknown) => {
+    if (origin !== 'remote' && ws.readyState === WebSocket.OPEN) {
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.writeUpdate(encoder, u);
+      ws.send(toBuf(encoding.toUint8Array(encoder)));
+    }
+  };
+
+  ydoc.on('update', onUpdate);
+  return () => { disposed = true; ydoc.off('update', onUpdate); ws.close(); ydoc.destroy(); };
+}, [token, activeBoardId]);
+
+
+  useEffect(() => {
+    if (!aiJob || aiJob.status === 'completed' || aiJob.status === 'failed' || !token) return;
+    const id = window.setInterval(async () => {
+      try {
+        const d = await apiFetch(`/ai-jobs/${aiJob.id}`); setAiJob(d.job);
+        if (d.job.status === 'completed' || d.job.status === 'failed') { setAiBusy(false); showToast(d.job.status === 'completed' ? `AI ${d.job.job_type} ready` : (d.job.error || 'AI failed')); }
+      } catch { setAiBusy(false); }
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [aiJob, token]);
+
+  const commitGraph = (nextNodes: CanvasNode[], nextEdges: CanvasEdge[], recordUndo = true) => {
+    if (!canEdit || !ydocRef.current) return;
+    if (recordUndo) { undoRef.current.push({ nodes: [...nodes], edges: [...edges] }); redoRef.current = []; }
+    const ydoc = ydocRef.current;
+    ydoc.transact(() => {
+      const yNodes = ydoc.getMap<CanvasNode>('nodes'); const yEdges = ydoc.getMap<CanvasEdge>('edges');
+      yNodes.clear(); yEdges.clear();
+      nextNodes.forEach((n) => yNodes.set(n.id, n));
+      nextEdges.forEach((e) => yEdges.set(e.id, e));
+    }, 'local');
+  };
+
+  const handleUndo = () => { const p = undoRef.current.pop(); if (!p) return; redoRef.current.push({ nodes: [...nodes], edges: [...edges] }); commitGraph(p.nodes, p.edges, false); };
+  const handleRedo = () => { const n = redoRef.current.pop(); if (!n) return; undoRef.current.push({ nodes: [...nodes], edges: [...edges] }); commitGraph(n.nodes, n.edges, false); };
+
+  const addNode = (kind: CanvasNode['kind']) => {
+    if (!canEdit) return;
+    const colors: Record<CanvasNode['kind'], string> = { sticky: '#fef08a', service: '#dbeafe', db: '#dcfce7', cache: '#fee2e2', queue: '#f3e8ff' };
+    const labels: Record<CanvasNode['kind'], string> = { sticky: 'Note', service: 'API Gateway', db: 'Neon Postgres', cache: 'Redis Cloud', queue: 'BullMQ Queue' };
+    const node: CanvasNode = { id: uid('n'), label: labels[kind], kind, x: 120 + ((nodes.length * 46) % 420), y: 110 + ((nodes.length * 38) % 280), color: colors[kind] };
+    commitGraph([...nodes, node], edges); setSelectedNodeId(node.id);
+  };
+
+  const deleteSelectedNode = () => {
+    if (!canEdit || !selectedNodeId) return;
+    commitGraph(nodes.filter((n) => n.id !== selectedNodeId), edges.filter((e) => e.from !== selectedNodeId && e.to !== selectedNodeId));
+    setSelectedNodeId(null);
+  };
+
+  const handleNodePointerDown = (e: React.PointerEvent, node: CanvasNode) => {
+    if (connectFromId && connectFromId !== node.id && canEdit) { commitGraph(nodes, [...edges, { id: uid('e'), from: connectFromId, to: node.id, label: 'calls' }]); setConnectFromId(null); return; }
+    setSelectedNodeId(node.id); if (!canEdit) return;
+    const rect = canvasRef.current?.getBoundingClientRect(); if (!rect) return;
+    dragOffset.current = { dx: e.clientX - rect.left - node.x, dy: e.clientY - rect.top - node.y };
+    setDraggingId(node.id);
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent) => {
+    if (!draggingId || !canEdit || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const target = nodes.find((n) => n.id === draggingId);
+    if (target && ydocRef.current) {
+      ydocRef.current.getMap<CanvasNode>('nodes').set(draggingId, {
+        ...target,
+        x: Math.max(16, Math.round(e.clientX - rect.left - dragOffset.current.dx)),
+        y: Math.max(16, Math.round(e.clientY - rect.top - dragOffset.current.dy)),
+      });
+    }
+  };
+
+  const handleCanvasPointerUp = () => { if (draggingId) { undoRef.current.push({ nodes: [...nodes], edges: [...edges] }); setDraggingId(null); } };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault(); setAuthError('');
+    try {
+      const data = await apiFetch(authMode === 'login' ? '/auth/login' : '/auth/register', {
+        method: 'POST', body: JSON.stringify(authMode === 'login' ? { email, password } : { email, name: name || 'Engineer', password }),
+      });
+      localStorage.setItem(TOKEN_KEY, data.token); setToken(data.token); setUser(data.user);
+    } catch (err) { setAuthError(String(err)); }
+  };
+
+  const handleCreateBoard = async () => {
+    if (!newBoardTitle.trim()) return;
+    const data = await apiFetch('/boards', { method: 'POST', body: JSON.stringify({ title: newBoardTitle.trim() }) });
+    setBoards((prev) => [data.board, ...prev]); setActiveBoardId(data.board.id); setNewBoardTitle(''); showToast('Board created');
+  };
+
+  const handleJoinShare = async () => {
+    if (!shareJoinInput.trim()) return;
+    const data = await apiFetch(`/boards/join/${shareJoinInput.trim()}`, { method: 'POST' });
+    const list = await apiFetch('/boards'); setBoards(list.boards || []); setActiveBoardId(data.boardId); setShareJoinInput(''); showToast(`Joined as ${data.role}`);
+  };
+
+  const handleAddComment = async () => {
+    if (!commentBody.trim() || !activeBoardId || !canComment) return;
+    await apiFetch(`/boards/${activeBoardId}/comments`, { method: 'POST', body: JSON.stringify({ objectId: selectedNodeId || 'board', body: commentBody.trim() }) });
+    const cRes = await apiFetch(`/boards/${activeBoardId}/comments`); setComments(cRes.comments || []); setCommentBody('');
+  };
+
+  const handleCreateVersion = async () => {
+    if (!activeBoardId || !canEdit) return;
+    await apiFetch(`/boards/${activeBoardId}/versions`, { method: 'POST', body: JSON.stringify({ label: versionLabel.trim() || 'Checkpoint' }) });
+    const vRes = await apiFetch(`/boards/${activeBoardId}/versions`); setVersions(vRes.versions || []); setVersionLabel(''); showToast('Checkpoint saved');
+  };
+
+  const handleRunAiJob = async () => {
+    if (!activeBoardId || !canEdit) return;
+    setAiBusy(true);
+    const data = await apiFetch(`/boards/${activeBoardId}/ai-jobs`, { method: 'POST', body: JSON.stringify({ jobType: aiType, prompt: aiPrompt, nodesText: nodes.map((n) => `${n.kind}:${n.label}`) }) });
+    setAiJob({ id: data.jobId, job_type: aiType, status: 'queued', progress: 0, stage: 'Queued' });
+  };
+
+  const applyAiDiagramToCanvas = () => {
+    const res = aiJob?.result; if (!res?.nodes?.length || !canEdit) return;
+    const genNodes: CanvasNode[] = res.nodes.map((n, i) => ({
+      id: n.id || uid('ai'), label: n.label,
+      kind: n.kind === 'db' || n.kind === 'cache' || n.kind === 'queue' || n.kind === 'sticky' ? n.kind : 'service',
+      x: 90 + (i % 3) * 240, y: 90 + Math.floor(i / 3) * 165, color: '#dbeafe',
+    }));
+    const valid = new Set(genNodes.map((n) => n.id));
+    const genEdges: CanvasEdge[] = (res.edges || []).filter((e) => valid.has(e.from) && valid.has(e.to)).map((e, i) => ({ id: `ai_e_${i}`, from: e.from, to: e.to, label: e.label || 'sync' }));
+    commitGraph([...nodes, ...genNodes], [...edges, ...genEdges]); showToast('Applied AI nodes');
+  };
+
+  const activeBoard = useMemo(() => boards.find((b) => b.id === activeBoardId) || null, [boards, activeBoardId]);
+  const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedNodeId) || null, [nodes, selectedNodeId]);
+
+  if (!token || !user) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <form onSubmit={handleAuthSubmit} className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-xl">
+          <div className="flex items-center justify-between">
+            <div><h1 className="text-2xl font-bold tracking-tight">Mirro</h1><p className="text-xs text-slate-400">Real-Time System Design Whiteboard</p></div>
+            <div className="flex gap-1 rounded-lg bg-slate-800 p-1 text-xs">
+              <button type="button" onClick={() => setAuthMode('login')} className={`px-2.5 py-1 rounded-md ${authMode === 'login' ? 'bg-indigo-600 text-white' : 'text-slate-300'}`}>Login</button>
+              <button type="button" onClick={() => setAuthMode('register')} className={`px-2.5 py-1 rounded-md ${authMode === 'register' ? 'bg-indigo-600 text-white' : 'text-slate-300'}`}>Register</button>
+            </div>
+          </div>
+          {authMode === 'register' && <input type="text" placeholder="Full name" value={name} onChange={(e) => setName(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />}
+          <input type="email" placeholder="Email address" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />
+          <input type="password" placeholder="Password (min 6 chars)" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />
+          {authError && <p className="text-xs text-rose-400">{authError}</p>}
+          <button type="submit" className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 py-2 text-sm font-medium">{authMode === 'login' ? 'Sign In' : 'Create Account'}</button>
+        </form>
+      </div>
+    );
   }
 
-  function handleMouseMove(e: React.MouseEvent<HTMLDivElement>) {
-    if (draggingId === null) return
-
-    const canvas = e.currentTarget.getBoundingClientRect()
-    const x = e.clientX - canvas.left
-    const y = e.clientY - canvas.top
-
-    setNotes(previous =>
-      previous.map(note =>
-        note.id === draggingId
-          ? { ...note, x: x - 90, y: y - 70 }
-          : note
-      )
-    )
-  }
-
-  function handleMouseUp() {
-    setDraggingId(null)
-  }
-
-  function addStickyNote() {
-  const newNote: Note = {
-    id: Date.now(),
-    title: 'New Note',
-    text: 'Write your ideas here...',
-    x: 250,
-    y: 180,
-    color: '#fff1a8',
-  }
-
-  setNotes(previous => [...previous, newNote])
-}
-
-function updateNote(id: number, field: 'title' | 'text', value: string) {
-  setNotes(previous =>
-    previous.map(note =>
-      note.id === id ? { ...note, [field]: value } : note
-    )
-  )
-}
-function deleteNote(id: number) {
-  setNotes(previous => previous.filter(note => note.id !== id))
-}
-function addShape(type: 'rect' | 'ellipse') {
-  const newShape: Shape = {
-    id: Date.now(),
-    type,
-    x: 300,
-    y: 200,
-  }
-
-  setShapes(previous => [...previous, newShape])
-}
   return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">Mirro<span>.</span></div>
-        <div className="board-name">My Workspace / Untitled Board</div>
-        <div className="top-actions">
-          <button className="share-btn">Share</button>
-          <div className="avatar">A</div>
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-slate-950 text-slate-100">
+      <header className="h-14 border-b border-slate-800 bg-slate-900 px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="font-bold text-indigo-400 tracking-tight">MIRRO</span>
+          <select value={activeBoardId} onChange={(e) => setActiveBoardId(e.target.value)} className="rounded-md bg-slate-800 border border-slate-700 px-2.5 py-1 text-sm max-w-[220px]">
+            {boards.map((b) => <option key={b.id} value={b.id}>{b.title}</option>)}
+          </select>
+          <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{boardRole}</span>
+        </div>
+        <div className="hidden md:flex items-center gap-3 text-xs bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5">
+          <span className="flex items-center gap-1.5"><Activity className="w-3.5 h-3.5 text-emerald-400" />WS: <strong className={wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>{wsStatus}</strong></span>
+          <span className="text-slate-600">|</span><span>RTT: {rttMs !== null ? `${rttMs}ms` : '--'}</span>
+          <span className="text-slate-600">|</span><span>Nodes: {nodes.length} · Edges: {edges.length}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          {activeBoard && <button onClick={() => { navigator.clipboard?.writeText(activeBoard.share_token || ''); showToast('Share token copied'); }} className="flex items-center gap-1 text-xs bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 rounded-md"><Share2 className="w-3.5 h-3.5" /> Share</button>}
+          <span className="text-xs text-slate-300 hidden sm:inline">{user.name}</span>
+          <button onClick={() => { localStorage.removeItem(TOKEN_KEY); setToken(''); setUser(null); }} className="p-1.5 rounded-md hover:bg-slate-800 text-slate-400" title="Sign out"><LogOut className="w-4 h-4" /></button>
         </div>
       </header>
-
-      <main className="workspace">
-        <aside className="sidebar">
-          <h3>Tools</h3>
-          <button>↖ Select</button>
-          <button onClick={addStickyNote}>▧ Sticky note</button>
-          <button onClick={() => addShape('rect')}>□ Rectangle</button>
-          <button onClick={() => addShape('ellipse')}>○ Circle</button>
-          <button>T Text</button>
-          <button>↗ Connector</button>
-          <div className="sidebar-bottom">
-            <p>AI Facilitator</p>
-            <button className="ai-btn">✦ Ask AI</button>
+      <div className="flex-1 flex min-h-0">
+        <aside className="w-60 border-r border-slate-800 bg-slate-900/70 p-3 flex flex-col gap-4 overflow-y-auto">
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-slate-400 flex items-center gap-1.5"><FolderKanban className="w-3.5 h-3.5" /> New Board</div>
+            <div className="flex gap-1.5">
+              <input value={newBoardTitle} onChange={(e) => setNewBoardTitle(e.target.value)} placeholder="Board title" className="flex-1 min-w-0 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs" />
+              <button onClick={handleCreateBoard} className="p-1.5 rounded bg-indigo-600 hover:bg-indigo-500"><Plus className="w-3.5 h-3.5" /></button>
+            </div>
+            <div className="flex gap-1.5">
+              <input value={shareJoinInput} onChange={(e) => setShareJoinInput(e.target.value)} placeholder="Join share token" className="flex-1 min-w-0 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs" />
+              <button onClick={handleJoinShare} className="px-2 rounded bg-slate-800 hover:bg-slate-700 text-xs">Join</button>
+            </div>
           </div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-400">Canvas Blocks</div>
+            <div className="grid grid-cols-2 gap-1.5 text-xs">
+              {(['sticky', 'service', 'db', 'cache', 'queue'] as const).map((kind) => (
+                <button key={kind} disabled={!canEdit} onClick={() => addNode(kind)} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left capitalize">+ {kind}</button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button onClick={handleUndo} disabled={!canEdit} className="flex-1 flex items-center justify-center gap-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 py-1.5 text-xs"><Undo2 className="w-3.5 h-3.5" /> Undo</button>
+            <button onClick={handleRedo} disabled={!canEdit} className="flex-1 flex items-center justify-center gap-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 py-1.5 text-xs"><Redo2 className="w-3.5 h-3.5" /> Redo</button>
+            <button onClick={deleteSelectedNode} disabled={!canEdit || !selectedNodeId} className="p-1.5 rounded bg-rose-950 hover:bg-rose-900 text-rose-300 disabled:opacity-40" title="Delete selected"><Trash2 className="w-3.5 h-3.5" /></button>
+          </div>
+          {selectedNode && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5 space-y-2 text-xs">
+              <div className="font-semibold text-slate-300">Selected Node</div>
+              <input disabled={!canEdit} value={selectedNode.label} onChange={(e) => commitGraph(nodes.map((n) => (n.id === selectedNode.id ? { ...n, label: e.target.value } : n)), edges, false)} className="w-full rounded bg-slate-900 border border-slate-700 px-2 py-1" />
+              <button onClick={() => setConnectFromId(connectFromId === selectedNode.id ? null : selectedNode.id)} className={`w-full rounded py-1 ${connectFromId === selectedNode.id ? 'bg-amber-600 text-white' : 'bg-slate-800 hover:bg-slate-700'}`}>
+                {connectFromId === selectedNode.id ? 'Click target node...' : 'Connect edge'}
+              </button>
+            </div>
+          )}
         </aside>
-
-        <section
-          className="canvas"
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
-        >
-          <div className="canvas-label">Untitled Board</div>
-
-          {notes.map(note => (
-            <div
-              key={note.id}
-              className="sticky-note"
-              style={{
-                left: note.x,
-                top: note.y,
-                backgroundColor: note.color,
-                cursor: draggingId === note.id ? 'grabbing' : 'grab',
-              }}
-              onMouseDown={() => handleMouseDown(note.id)}
-            >
-              <button
-  className="delete-note"
-  onClick={() => deleteNote(note.id)}
-  onMouseDown={(e) => e.stopPropagation()}
->
-  ×
-</button>
-             
-<input
-  className="note-title"
-  value={note.title}
-  onChange={(e) => updateNote(note.id, 'title', e.target.value)}
-  onMouseDown={(e) => e.stopPropagation()}
-/>
-
-<textarea
-  className="note-text"
-  value={note.text}
-  onChange={(e) => updateNote(note.id, 'text', e.target.value)}
-  onMouseDown={(e) => e.stopPropagation()}
-/>
-
+        <main ref={canvasRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} className="flex-1 relative overflow-hidden bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]">
+          <svg className="absolute inset-0 w-full h-full pointer-events-none">
+            {edges.map((e) => {
+              const a = nodes.find((n) => n.id === e.from); const b = nodes.find((n) => n.id === e.to);
+              return a && b ? <line key={e.id} x1={a.x + 80} y1={a.y + 32} x2={b.x + 80} y2={b.y + 32} stroke="#64748b" strokeWidth={2} /> : null;
+            })}
+          </svg>
+          {nodes.map((node) => (
+            <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
+              <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
+              <div className="text-xs font-semibold break-words">{node.label}</div>
             </div>
           ))}
-{shapes.map(shape => (
-  <div
-    key={shape.id}
-    className={`shape ${shape.type}`}
-    style={{
-      left: shape.x,
-      top: shape.y,
-    }}
-  />
-))}
-          <div className="zoom-controls">
-            <button>−</button>
-            <span>100%</span>
-            <button>+</button>
+          {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-lg bg-slate-800 border border-slate-700 px-4 py-2 text-xs text-slate-100 shadow-lg flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-emerald-400" />{toast}</div>}
+        </main>
+        <aside className="w-80 border-l border-slate-800 bg-slate-900/70 flex flex-col">
+          <div className="grid grid-cols-3 border-b border-slate-800 text-xs">
+            <button onClick={() => setTab('ai')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'ai' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><Bot className="w-3.5 h-3.5" /> AI</button>
+            <button onClick={() => setTab('comments')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'comments' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><MessageSquare className="w-3.5 h-3.5" /> Notes ({comments.length})</button>
+            <button onClick={() => setTab('versions')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'versions' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><History className="w-3.5 h-3.5" /> History</button>
           </div>
-        </section>
-      </main>
+          <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+            {tab === 'ai' && (
+              <>
+                <div className="flex gap-1.5">
+                  <select value={aiType} onChange={(e) => setAiType(e.target.value as typeof aiType)} className="flex-1 rounded bg-slate-950 border border-slate-700 px-2 py-1.5">
+                    <option value="critique">System Design Critique</option><option value="diagram">Generate Diagram</option>
+                    <option value="cluster">Cluster Notes</option><option value="summary">Executive Summary</option>
+                  </select>
+                  <button disabled={aiBusy || !canEdit} onClick={handleRunAiJob} className="px-3 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 flex items-center gap-1 font-medium"><Sparkles className="w-3.5 h-3.5" /> Run</button>
+                </div>
+                <textarea rows={3} value={aiPrompt} onChange={(e) => setAiPrompt(e.target.value)} className="w-full rounded bg-slate-950 border border-slate-700 p-2" />
+                {aiJob && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-2">
+                    <div className="flex items-center justify-between"><span className="font-semibold uppercase text-indigo-300">{aiJob.status} ({aiJob.progress}%)</span><span className="text-slate-400">{aiJob.stage}</span></div>
+                    {aiJob.result?.summary && <p className="text-slate-200 leading-relaxed">{aiJob.result.summary}</p>}
+                    {aiJob.result?.findings?.map((f, i) => <div key={i} className="rounded bg-slate-900 p-2 border border-slate-800"><div className="font-semibold text-amber-300 uppercase">{f.severity} · {f.area}</div><div className="text-slate-300 mt-0.5">{f.recommendation}</div></div>)}
+                    {aiJob.result?.nodes?.length ? <button onClick={applyAiDiagramToCanvas} className="w-full rounded bg-emerald-600 hover:bg-emerald-500 py-1.5 font-medium">Apply {aiJob.result.nodes.length} AI Nodes to Canvas</button> : null}
+                  </div>
+                )}
+              </>
+            )}
+            {tab === 'comments' && (
+              <>
+                <div className="flex gap-1.5">
+                  <input disabled={!canComment} value={commentBody} onChange={(e) => setCommentBody(e.target.value)} placeholder="Add note or @mention..." className="flex-1 rounded bg-slate-950 border border-slate-700 px-2 py-1.5" />
+                  <button disabled={!canComment} onClick={handleAddComment} className="px-3 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40">Post</button>
+                </div>
+                <div className="space-y-2">{comments.map((c) => <div key={c.id} className="rounded bg-slate-950 border border-slate-800 p-2.5"><div className="flex items-center justify-between text-[11px] text-slate-400"><span className="font-semibold text-slate-200">{c.author_name}</span><span>{c.object_id}</span></div><p className="mt-1 text-slate-200">{c.body}</p></div>)}</div>
+              </>
+            )}
+            {tab === 'versions' && (
+              <>
+                <div className="flex gap-1.5">
+                  <input disabled={!canEdit} value={versionLabel} onChange={(e) => setVersionLabel(e.target.value)} placeholder="Checkpoint label" className="flex-1 rounded bg-slate-950 border border-slate-700 px-2 py-1.5" />
+                  <button disabled={!canEdit} onClick={handleCreateVersion} className="px-3 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40">Save</button>
+                </div>
+                <div className="space-y-1.5">{versions.map((v) => <div key={v.id} className="rounded bg-slate-950 border border-slate-800 p-2 flex items-center justify-between"><span className="font-medium text-slate-200">{v.label}</span><span className="text-[11px] text-slate-500">#{v.id}</span></div>)}</div>
+              </>
+            )}
+          </div>
+        </aside>
+      </div>
     </div>
-  )
+  );
 }
-
-export default App
