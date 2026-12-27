@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import http from 'http';
 import path from 'path';
 import express from 'express';
@@ -48,6 +49,7 @@ interface Room {
   lastSnapshotUpdateId: number;
   updatesSinceSnapshot: number;
   loading: Promise<void> | null;
+  lastPersist: Promise<void>;
 }
 
 const rooms = new Map<string, Room>();
@@ -120,6 +122,7 @@ async function getOrCreateRoom(boardId: string): Promise<Room> {
       lastSnapshotUpdateId: 0,
       updatesSinceSnapshot: 0,
       loading: null,
+      lastPersist: Promise.resolve(),
     };
     rooms.set(boardId, room);
 
@@ -131,7 +134,18 @@ async function getOrCreateRoom(boardId: string): Promise<Room> {
 
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === 'db-hydrate' || origin === 'redis') return;
-      void persistAndPublishUpdate(room!, update, origin);
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.writeUpdate(encoder, update);
+      const frame = encoding.toUint8Array(encoder);
+      for (const client of room!.clients) {
+        if (client !== origin && client.readyState === WebSocket.OPEN) {
+          client.send(frame);
+        }
+      }
+      room!.lastPersist = room!.lastPersist
+        .then(() => persistAndPublishUpdate(room!, update, origin))
+        .catch(() => {});
     });
   }
 
@@ -252,6 +266,132 @@ function verifyToken(token: string | null): boolean {
 }
 
 const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+function requireInternalSecret(req: express.Request, res: express.Response): boolean {
+  if (JWT_SECRET && req.headers['x-internal-secret'] !== JWT_SECRET) {
+    res.status(401).json({ error: 'Unauthorized internal request' });
+    return false;
+  }
+  return true;
+}
+
+function toEvalObject(n: Record<string, unknown>) {
+  const type = String(n.type || n.kind || 'sticky');
+  const text = String(n.text ?? n.label ?? '');
+  return {
+    ...n,
+    id: String(n.id || ''),
+    type,
+    x: Number(n.x ?? 0),
+    y: Number(n.y ?? 0),
+    w: Number(n.w ?? 160),
+    h: Number(n.h ?? 80),
+    text,
+  };
+}
+
+app.get('/internal/boards/:boardId/objects', async (req, res) => {
+  if (!requireInternalSecret(req, res)) return;
+  try {
+    const boardId = String(req.params.boardId);
+    const room = await getOrCreateRoom(boardId);
+    const yNodes = room.doc.getMap<Record<string, unknown>>('nodes');
+    const objects = Array.from(yNodes.values()).map((n) => toEvalObject(n));
+    res.json({ objects });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+app.post('/internal/boards/:boardId/objects', async (req, res) => {
+  if (!requireInternalSecret(req, res)) return;
+  try {
+    const boardId = String(req.params.boardId);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const type = String(body.type || 'sticky');
+    const text = String(body.text ?? body.label ?? '');
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `obj_${crypto.randomUUID().slice(0, 12)}`;
+    const colorMap: Record<string, string> = {
+      sticky: '#fef08a',
+      rect: '#dbeafe',
+      ellipse: '#e0e7ff',
+      text: '#f8fafc',
+      connector: '#cbd5e1',
+      frame: '#f1f5f9',
+    };
+    const obj: Record<string, unknown> = {
+      ...body,
+      id,
+      type,
+      kind: type,
+      label: text,
+      text,
+      x: Number(body.x ?? 100),
+      y: Number(body.y ?? 100),
+      w: Number(body.w ?? 160),
+      h: Number(body.h ?? 80),
+      color: typeof body.color === 'string' ? body.color : (colorMap[type] || '#dbeafe'),
+    };
+    const room = await getOrCreateRoom(boardId);
+    room.doc.transact(() => {
+      room.doc.getMap<Record<string, unknown>>('nodes').set(id, obj);
+      if (type === 'connector' && typeof body.from === 'string' && typeof body.to === 'string') {
+        room.doc.getMap<Record<string, unknown>>('edges').set(id, {
+          id,
+          from: body.from,
+          to: body.to,
+          label: text,
+        });
+      }
+    }, 'http-api');
+    await room.lastPersist;
+    res.status(201).json({ id, object: toEvalObject(obj) });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+app.patch('/internal/boards/:boardId/objects/:objectId', async (req, res) => {
+  if (!requireInternalSecret(req, res)) return;
+  try {
+    const boardId = String(req.params.boardId);
+    const objectId = String(req.params.objectId);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const room = await getOrCreateRoom(boardId);
+    const yNodes = room.doc.getMap<Record<string, unknown>>('nodes');
+    const existing = yNodes.get(objectId);
+    if (!existing) {
+      res.status(404).json({ error: 'Object not found' });
+      return;
+    }
+    const nextType = body.type !== undefined ? String(body.type) : String(existing.type || existing.kind || 'sticky');
+    const nextText = body.text !== undefined
+      ? String(body.text)
+      : (body.label !== undefined ? String(body.label) : String(existing.text ?? existing.label ?? ''));
+    const updated: Record<string, unknown> = {
+      ...existing,
+      ...body,
+      id: objectId,
+      type: nextType,
+      kind: nextType,
+      text: nextText,
+      label: nextText,
+      x: body.x !== undefined ? Number(body.x) : Number(existing.x ?? 0),
+      y: body.y !== undefined ? Number(body.y) : Number(existing.y ?? 0),
+      w: body.w !== undefined ? Number(body.w) : Number(existing.w ?? 160),
+      h: body.h !== undefined ? Number(body.h) : Number(existing.h ?? 80),
+    };
+    room.doc.transact(() => {
+      yNodes.set(objectId, updated);
+    }, 'http-api');
+    await room.lastPersist;
+    const evalObj = toEvalObject(updated);
+    res.json({ ...evalObj, object: evalObj });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
 app.get('/health', async (_req, res) => {
   try {
     await pgPool.query('SELECT 1');

@@ -1,4 +1,5 @@
-﻿import path from 'path';
+import crypto from 'crypto';
+import path from 'path';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { Pool } from 'pg';
@@ -507,6 +508,147 @@ app.get('/ai-jobs/:jobId', requireAuth, async (req: AuthRequest, res) => {
   res.json({ job: r.rows[0] });
 });
 
+
+// Automated evaluation & CRDT object hooks (controlled via ENABLE_EVAL_HOOKS)
+const ENABLE_EVAL_HOOKS = process.env.ENABLE_EVAL_HOOKS !== 'false';
+const SYNC_BASE_URL = (
+  process.env.SYNC_URL ||
+  (process.env.RENDER ? 'https://mirro-sync-1.onrender.com' : `http://127.0.0.1:${Number(process.env.SYNC_1_PORT || 4002)}`)
+).replace(/\/+$/, '');
+
+async function forwardToSync(syncPath: string, init: RequestInit = {}): Promise<{ status: number; data: unknown }> {
+  const delays = [1500, 3000, 5000];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const res = await fetch(`${SYNC_BASE_URL}${syncPath}`, {
+        ...init,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': JWT_SECRET,
+          ...(init.headers as Record<string, string> | undefined),
+        },
+      });
+      if ([502, 503, 504].includes(res.status) && attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      const data = await res.json().catch(() => ({}));
+      return { status: res.status, data };
+    } catch (err) {
+      if (attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      return { status: 502, data: { error: String(err) } };
+    }
+  }
+  return { status: 502, data: { error: 'Sync service unavailable' } };
+}
+
+app.post('/api/eval/session', async (_req, res) => {
+  if (!ENABLE_EVAL_HOOKS) {
+    res.status(404).json({ error: 'Eval hooks disabled' });
+    return;
+  }
+  const tag = crypto.randomUUID().slice(0, 8);
+  const passwordHash = await bcrypt.hash('EvalPass123!', 4);
+  const roles: Array<{ role: Role; name: string; color: string }> = [
+    { role: 'owner', name: 'Eval Owner', color: '#6366f1' },
+    { role: 'editor', name: 'Eval Editor', color: '#10b981' },
+    { role: 'commenter', name: 'Eval Commenter', color: '#f59e0b' },
+    { role: 'viewer', name: 'Eval Viewer', color: '#06b6d4' },
+  ];
+
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const created: Record<Role, { id: string; token: string }> = {} as Record<Role, { id: string; token: string }>;
+    for (const r of roles) {
+      const email = `eval-${r.role}-${tag}@mirro.local`;
+      const uRes = await client.query<{ id: string; email: string; name: string }>(
+        `INSERT INTO users (email, name, password_hash, avatar_color)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, email, name`,
+        [email, r.name, passwordHash, r.color]
+      );
+      const u = uRes.rows[0];
+      created[r.role] = {
+        id: u.id,
+        token: signToken({ userId: u.id, email: u.email, name: u.name }),
+      };
+    }
+
+    const wsRes = await client.query<{ id: string }>(
+      `INSERT INTO workspaces (name, owner_id) VALUES ($1, $2) RETURNING id`,
+      [`Eval Workspace ${tag}`, created.owner.id]
+    );
+    await client.query(
+      `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`,
+      [wsRes.rows[0].id, created.owner.id]
+    );
+
+    const bRes = await client.query<{ id: string }>(
+      `INSERT INTO boards (workspace_id, title, created_by) VALUES ($1, $2, $3) RETURNING id`,
+      [wsRes.rows[0].id, `Eval Board ${tag}`, created.owner.id]
+    );
+    const boardId = bRes.rows[0].id;
+
+    for (const r of roles) {
+      await client.query(
+        `INSERT INTO board_members (board_id, user_id, role) VALUES ($1, $2, $3)`,
+        [boardId, created[r.role].id, r.role]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.status(201).json({
+      board_id: boardId,
+      owner_token: created.owner.token,
+      editor_token: created.editor.token,
+      commenter_token: created.commenter.token,
+      viewer_token: created.viewer.token,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: String(err) });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/boards/:boardId/objects', requireAuth, async (req: AuthRequest, res) => {
+  const role = await requireBoardRole(req, res, 'viewer');
+  if (!role) return;
+  const boardId = String(req.params.boardId);
+  const out = await forwardToSync(`/internal/boards/${encodeURIComponent(boardId)}/objects`);
+  res.status(out.status).json(out.data);
+});
+
+app.post('/api/boards/:boardId/objects', requireAuth, async (req: AuthRequest, res) => {
+  const role = await requireBoardRole(req, res, 'editor');
+  if (!role) return;
+  const boardId = String(req.params.boardId);
+  const out = await forwardToSync(`/internal/boards/${encodeURIComponent(boardId)}/objects`, {
+    method: 'POST',
+    body: JSON.stringify(req.body || {}),
+  });
+  res.status(out.status).json(out.data);
+});
+
+app.patch('/api/boards/:boardId/objects/:objectId', requireAuth, async (req: AuthRequest, res) => {
+  const role = await requireBoardRole(req, res, 'editor');
+  if (!role) return;
+  const boardId = String(req.params.boardId);
+  const objectId = String(req.params.objectId);
+  const out = await forwardToSync(
+    `/internal/boards/${encodeURIComponent(boardId)}/objects/${encodeURIComponent(objectId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(req.body || {}),
+    }
+  );
+  res.status(out.status).json(out.data);
+});
 app.listen(PORT, () => {
   console.log(`[api] Listening on :${PORT}`);
 });

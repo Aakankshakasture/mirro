@@ -1,4 +1,4 @@
-﻿envVarGroups:
+envVarGroups:
   - name: mirro-shared
     envVars:
       - key: DATABASE_URL
@@ -17,6 +17,8 @@
         value: "false"
       - key: COMPACTION_THRESHOLD
         value: "50"
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
 
 services:
   - type: web

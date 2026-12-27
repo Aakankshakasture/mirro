@@ -1,4 +1,4 @@
-﻿import http from 'http';
+import http from 'http';
 import path from 'path';
 import express from 'express';
 import cors from 'cors';
@@ -59,6 +59,7 @@ const apiProxy = createProxyMiddleware({
   changeOrigin: true,
   secure: true,
   pathFilter: [
+    '/api',
     '/auth',
     '/workspaces',
     '/boards',
