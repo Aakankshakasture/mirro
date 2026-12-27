@@ -1,6 +1,7 @@
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
+import * as awarenessProtocol from 'y-protocols/awareness';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import {
@@ -15,6 +16,7 @@ interface CanvasNode { id: string; label: string; kind: 'sticky' | 'service' | '
 interface CanvasEdge { id: string; from: string; to: string; label?: string; }
 interface CommentItem { id: string; object_id: string; body: string; resolved: boolean; created_at: string; author_name: string; avatar_color: string; }
 interface VersionItem { id: number; label: string; created_at: string; }
+interface RemoteCursor { clientId: number; name: string; color: string; x: number; y: number; }
 interface AiJob {
   id: string; job_type: 'cluster' | 'diagram' | 'summary' | 'critique';
   status: 'queued' | 'processing' | 'completed' | 'failed'; progress: number; stage: string;
@@ -55,6 +57,11 @@ export default function App() {
   const undoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
   const redoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const awarenessRef = useRef<awarenessProtocol.Awareness | null>(null);
+  const [cursors, setCursors] = useState<RemoteCursor[]>([]);
+  const lastCursorSentRef = useRef(0);
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
   const viewportRef = useRef<HTMLElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const canEdit = boardRole === 'owner' || boardRole === 'editor';
@@ -109,69 +116,188 @@ export default function App() {
   }, [token]);
 
   useEffect(() => {
-  if (!token || !activeBoardId) return;
-  let disposed = false;
-  const MSG_SYNC = 0;
-  const toBuf = (u: Uint8Array) => {
-    const copy = new Uint8Array(u.byteLength);
-    copy.set(u);
-    return copy.buffer;
-  };
+    if (user && awarenessRef.current) {
+      awarenessRef.current.setLocalStateField('user', { name: user.name, color: user.avatar_color || '#6366f1' });
+    }
+  }, [user]);
 
-  const ydoc = new Y.Doc(); ydocRef.current = ydoc;
-  const yNodes = ydoc.getMap<CanvasNode>('nodes'); const yEdges = ydoc.getMap<CanvasEdge>('edges');
-  const syncY = () => { if (!disposed) { setNodes(Array.from(yNodes.values())); setEdges(Array.from(yEdges.values())); } };
-  yNodes.observe(syncY); yEdges.observe(syncY);
-  apiFetch(`/boards/${activeBoardId}`).then((d) => !disposed && setBoardRole(d.role || 'viewer')).catch(() => {});
-  Promise.all([apiFetch(`/boards/${activeBoardId}/comments`), apiFetch(`/boards/${activeBoardId}/versions`)])
-    .then(([c, v]) => { if (!disposed) { setComments(c.comments || []); setVersions(v.versions || []); } }).catch(() => {});
+  useEffect(() => {
+    if (!token || !activeBoardId) return;
+    let disposed = false;
+    const MSG_SYNC = 0;
+    const MSG_AWARENESS = 1;
+    const CACHE_KEY = `mirro_ydoc_${activeBoardId}`;
+    const toBuf = (u: Uint8Array) => {
+      const copy = new Uint8Array(u.byteLength);
+      copy.set(u);
+      return copy.buffer;
+    };
+    const u8ToB64 = (u: Uint8Array) => {
+      let s = '';
+      for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+      return btoa(s);
+    };
+    const b64ToU8 = (b: string) => {
+      const s = atob(b);
+      const u = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+      return u;
+    };
 
-  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  const apiUrl = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, ''); const wsBase = (import.meta.env.VITE_WS_URL || (apiUrl ? apiUrl.replace(/^http/, 'ws') : `${proto}://${window.location.host}`)).replace(/\/+$/, ''); const ws = new WebSocket(`${wsBase}/ws?boardId=${encodeURIComponent(activeBoardId)}&token=${encodeURIComponent(token)}`);
-  ws.binaryType = 'arraybuffer';
-  const tStart = performance.now();
-  setWsStatus('connecting');
+    const ydoc = new Y.Doc(); ydocRef.current = ydoc;
+    const awareness = new awarenessProtocol.Awareness(ydoc); awarenessRef.current = awareness;
+    awareness.setLocalStateField('user', {
+      name: userRef.current?.name || 'Collaborator',
+      color: userRef.current?.avatar_color || '#6366f1',
+    });
 
-  ws.onopen = () => {
-    if (disposed) return;
-    setWsStatus('connected');
-    setRttMs(Math.round(performance.now() - tStart));
-    const encoder = encoding.createEncoder();
-    encoding.writeVarUint(encoder, MSG_SYNC);
-    syncProtocol.writeSyncStep1(encoder, ydoc);
-    ws.send(toBuf(encoding.toUint8Array(encoder)));
-  };
+    const yNodes = ydoc.getMap<CanvasNode>('nodes'); const yEdges = ydoc.getMap<CanvasEdge>('edges');
+    const syncY = () => { if (!disposed) { setNodes(Array.from(yNodes.values())); setEdges(Array.from(yEdges.values())); } };
+    yNodes.observe(syncY); yEdges.observe(syncY);
 
-  ws.onmessage = (e) => {
-    if (disposed || !(e.data instanceof ArrayBuffer)) return;
-    const t0 = performance.now();
-    const decoder = decoding.createDecoder(new Uint8Array(e.data));
-    const msgType = decoding.readVarUint(decoder);
-    if (msgType === MSG_SYNC) {
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, MSG_SYNC);
-      syncProtocol.readSyncMessage(decoder, encoder, ydoc, 'remote');
-      if (encoding.length(encoder) > 1 && ws.readyState === WebSocket.OPEN) {
+    try {
+      const cached = localStorage.getItem(CACHE_KEY);
+      if (cached) Y.applyUpdate(ydoc, b64ToU8(cached), 'local-cache');
+    } catch { /* ignore invalid cache */ }
+    syncY();
+
+    apiFetch(`/boards/${activeBoardId}`).then((d) => !disposed && setBoardRole(d.role || 'viewer')).catch(() => {});
+    Promise.all([apiFetch(`/boards/${activeBoardId}/comments`), apiFetch(`/boards/${activeBoardId}/versions`)])
+      .then(([c, v]) => { if (!disposed) { setComments(c.comments || []); setVersions(v.versions || []); } }).catch(() => {});
+
+    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const apiUrl = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+    const wsBase = (import.meta.env.VITE_WS_URL || (apiUrl ? apiUrl.replace(/^http/, 'ws') : `${proto}://${window.location.host}`)).replace(/\/+$/, '');
+    const wsUrl = `${wsBase}/ws?boardId=${encodeURIComponent(activeBoardId)}&token=${encodeURIComponent(token)}`;
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let saveTimer: number | null = null;
+    let retryMs = 1000;
+
+    const sendAwareness = (clientIds: number[]) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN || clientIds.length === 0) return;
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, MSG_AWARENESS);
+      encoding.writeVarUint8Array(enc, awarenessProtocol.encodeAwarenessUpdate(awareness, clientIds));
+      ws.send(toBuf(encoding.toUint8Array(enc)));
+    };
+
+    const syncCursors = () => {
+      if (disposed) return;
+      const list: RemoteCursor[] = [];
+      awareness.getStates().forEach((st: Record<string, unknown>, clientId: number) => {
+        if (clientId === ydoc.clientID) return;
+        const cur = st?.cursor as { x?: number; y?: number } | undefined;
+        const usr = st?.user as { name?: string; color?: string } | undefined;
+        if (cur && typeof cur.x === 'number' && typeof cur.y === 'number') {
+          list.push({ clientId, name: usr?.name || 'Collaborator', color: usr?.color || '#6366f1', x: cur.x, y: cur.y });
+        }
+      });
+      setCursors(list);
+    };
+
+    const onAwarenessUpdate = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+      syncCursors();
+      if (origin !== 'remote') sendAwareness(added.concat(updated, removed));
+    };
+    awareness.on('update', onAwarenessUpdate);
+
+    const scheduleSave = () => {
+      if (saveTimer !== null) window.clearTimeout(saveTimer);
+      saveTimer = window.setTimeout(() => {
+        try { localStorage.setItem(CACHE_KEY, u8ToB64(Y.encodeStateAsUpdate(ydoc))); } catch { /* ignore quota */ }
+      }, 250);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (reconnectTimer !== null) { window.clearTimeout(reconnectTimer); reconnectTimer = null; }
+      const tStart = performance.now();
+      setWsStatus('connecting');
+      const socket = new WebSocket(wsUrl);
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+
+      socket.onopen = () => {
+        if (disposed || ws !== socket) return;
+        retryMs = 1000;
+        setWsStatus('connected');
+        setRttMs(Math.round(performance.now() - tStart));
+        const encoder = encoding.createEncoder();
+        encoding.writeVarUint(encoder, MSG_SYNC);
+        syncProtocol.writeSyncStep1(encoder, ydoc);
+        socket.send(toBuf(encoding.toUint8Array(encoder)));
+        sendAwareness([ydoc.clientID]);
+      };
+
+      socket.onmessage = (e) => {
+        if (disposed || !(e.data instanceof ArrayBuffer)) return;
+        const t0 = performance.now();
+        const decoder = decoding.createDecoder(new Uint8Array(e.data));
+        const msgType = decoding.readVarUint(decoder);
+        if (msgType === MSG_SYNC) {
+          const encoder = encoding.createEncoder();
+          encoding.writeVarUint(encoder, MSG_SYNC);
+          syncProtocol.readSyncMessage(decoder, encoder, ydoc, 'remote');
+          if (encoding.length(encoder) > 1 && socket.readyState === WebSocket.OPEN) {
+            socket.send(toBuf(encoding.toUint8Array(encoder)));
+          }
+          setRttMs(Math.max(1, Math.round(performance.now() - t0)));
+        } else if (msgType === MSG_AWARENESS) {
+          const update = decoding.readVarUint8Array(decoder);
+          awarenessProtocol.applyAwarenessUpdate(awareness, update, 'remote');
+        }
+      };
+
+      socket.onclose = () => {
+        if (disposed || ws !== socket) return;
+        setWsStatus('disconnected');
+        reconnectTimer = window.setTimeout(() => {
+          retryMs = Math.min(8000, Math.round(retryMs * 1.5));
+          connect();
+        }, retryMs);
+      };
+
+      socket.onerror = () => { socket.close(); };
+    };
+
+    const onUpdate = (u: Uint8Array, origin: unknown) => {
+      scheduleSave();
+      if (origin !== 'remote' && origin !== 'local-cache' && ws && ws.readyState === WebSocket.OPEN) {
+        const encoder = encoding.createEncoder();
+        encoding.writeVarUint(encoder, MSG_SYNC);
+        syncProtocol.writeUpdate(encoder, u);
         ws.send(toBuf(encoding.toUint8Array(encoder)));
       }
-      setRttMs(Math.max(1, Math.round(performance.now() - t0)));
-    }
-  };
+    };
 
-  ws.onclose = () => { if (!disposed) setWsStatus('disconnected'); };
+    const onOnline = () => {
+      if (!disposed && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        retryMs = 1000;
+        connect();
+      }
+    };
 
-  const onUpdate = (u: Uint8Array, origin: unknown) => {
-    if (origin !== 'remote' && ws.readyState === WebSocket.OPEN) {
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, MSG_SYNC);
-      syncProtocol.writeUpdate(encoder, u);
-      ws.send(toBuf(encoding.toUint8Array(encoder)));
-    }
-  };
+    ydoc.on('update', onUpdate);
+    window.addEventListener('online', onOnline);
+    connect();
 
-  ydoc.on('update', onUpdate);
-  return () => { disposed = true; ydoc.off('update', onUpdate); ws.close(); ydoc.destroy(); };
-}, [token, activeBoardId]);
+    return () => {
+      disposed = true;
+      window.removeEventListener('online', onOnline);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (saveTimer !== null) window.clearTimeout(saveTimer);
+      awarenessProtocol.removeAwarenessStates(awareness, [ydoc.clientID], 'local');
+      awareness.off('update', onAwarenessUpdate);
+      ydoc.off('update', onUpdate);
+      ws?.close();
+      awareness.destroy();
+      ydoc.destroy();
+      awarenessRef.current = null;
+      setCursors([]);
+    };
+  }, [token, activeBoardId]);
 
 
   useEffect(() => {
@@ -189,12 +315,41 @@ export default function App() {
     if (!canEdit || !ydocRef.current) return;
     if (recordUndo) { undoRef.current.push({ nodes: [...nodes], edges: [...edges] }); redoRef.current = []; }
     const ydoc = ydocRef.current;
+    const prevNodeIds = new Set(nodes.map((n) => n.id));
+    const nextNodeIds = new Set(nextNodes.map((n) => n.id));
+    const prevEdgeIds = new Set(edges.map((e) => e.id));
+    const nextEdgeIds = new Set(nextEdges.map((e) => e.id));
     ydoc.transact(() => {
       const yNodes = ydoc.getMap<CanvasNode>('nodes'); const yEdges = ydoc.getMap<CanvasEdge>('edges');
-      yNodes.clear(); yEdges.clear();
-      nextNodes.forEach((n) => yNodes.set(n.id, n));
-      nextEdges.forEach((e) => yEdges.set(e.id, e));
+      prevNodeIds.forEach((id) => { if (!nextNodeIds.has(id)) yNodes.delete(id); });
+      prevEdgeIds.forEach((id) => { if (!nextEdgeIds.has(id)) yEdges.delete(id); });
+      nextNodes.forEach((n) => {
+        const cur = yNodes.get(n.id);
+        if (!cur || cur.x !== n.x || cur.y !== n.y || cur.label !== n.label || cur.color !== n.color || cur.kind !== n.kind) {
+          yNodes.set(n.id, n);
+        }
+      });
+      nextEdges.forEach((e) => {
+        const cur = yEdges.get(e.id);
+        if (!cur || cur.from !== e.from || cur.to !== e.to || cur.label !== e.label) {
+          yEdges.set(e.id, e);
+        }
+      });
     }, 'local');
+  };
+
+  const handleCursorMove = (e: React.PointerEvent<HTMLElement>) => {
+    const now = performance.now();
+    if (now - lastCursorSentRef.current < 40) return;
+    const el = canvasRef.current;
+    const aw = awarenessRef.current;
+    if (!el || !aw) return;
+    lastCursorSentRef.current = now;
+    const rect = el.getBoundingClientRect();
+    aw.setLocalStateField('cursor', {
+      x: Math.round((e.clientX - rect.left) / zoom),
+      y: Math.round((e.clientY - rect.top) / zoom),
+    });
   };
 
   const handleUndo = () => { const p = undoRef.current.pop(); if (!p) return; redoRef.current.push({ nodes: [...nodes], edges: [...edges] }); commitGraph(p.nodes, p.edges, false); };
@@ -416,7 +571,7 @@ export default function App() {
             <Activity className="w-3 h-3 text-emerald-400" />
             <strong className={wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>{wsStatus}</strong>
           </div>
-          <main ref={viewportRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} onPointerCancel={handleCanvasPointerUp} className={`flex-1 relative overflow-auto select-none ${draggingId ? 'touch-none' : ''} bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]`}>
+          <main ref={viewportRef} onPointerMove={(e) => { handleCanvasPointerMove(e); handleCursorMove(e); }} onPointerUp={handleCanvasPointerUp} onPointerCancel={handleCanvasPointerUp} className={`flex-1 relative overflow-auto select-none ${draggingId ? 'touch-none' : ''} bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]`}>
             <div style={{ width: Math.round(worldW * zoom), height: Math.round(worldH * zoom), position: 'relative' }}>
               <div ref={canvasRef} style={{ width: worldW, height: worldH, transform: `scale(${zoom})`, transformOrigin: '0 0' }} className="relative">
                 <svg className="absolute inset-0 w-full h-full pointer-events-none">
@@ -429,6 +584,12 @@ export default function App() {
                   <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing touch-none select-none border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
                     <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
                     <div className="text-xs font-semibold break-words">{node.label}</div>
+                  </div>
+                ))}
+                {cursors.map((c) => (
+                  <div key={c.clientId} style={{ transform: `translate(${c.x}px, ${c.y}px)` }} className="absolute top-0 left-0 pointer-events-none z-20 transition-transform duration-75">
+                    <div className="w-2.5 h-2.5 rounded-full border-2 border-white shadow" style={{ backgroundColor: c.color }} />
+                    <div className="mt-0.5 ml-2 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white whitespace-nowrap shadow" style={{ backgroundColor: c.color }}>{c.name}</div>
                   </div>
                 ))}
               </div>
