@@ -455,6 +455,93 @@ export default function App() {
 
   const activeBoard = useMemo(() => boards.find((b) => b.id === activeBoardId) || null, [boards, activeBoardId]);
   const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedNodeId) || null, [nodes, selectedNodeId]);
+
+  const buildBoardSvg = () => {
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const pad = 40;
+    const minX = nodes.length ? Math.min(...nodes.map((n) => n.x)) - pad : 0;
+    const minY = nodes.length ? Math.min(...nodes.map((n) => n.y)) - pad : 0;
+    const maxX = nodes.length ? Math.max(...nodes.map((n) => n.x + 160)) + pad : 800;
+    const maxY = nodes.length ? Math.max(...nodes.map((n) => n.y + 80)) + pad : 500;
+    const w = Math.max(400, maxX - minX);
+    const h = Math.max(300, maxY - minY);
+    const lines = edges.map((e) => {
+      const a = nodes.find((n) => n.id === e.from);
+      const b = nodes.find((n) => n.id === e.to);
+      if (!a || !b) return '';
+      return `<line x1="${a.x - minX + 80}" y1="${a.y - minY + 32}" x2="${b.x - minX + 80}" y2="${b.y - minY + 32}" stroke="#64748b" stroke-width="2" />`;
+    }).join('');
+    const rects = nodes.map((n) => {
+      const x = n.x - minX;
+      const y = n.y - minY;
+      return `<g transform="translate(${x},${y})"><rect width="160" height="68" rx="12" fill="${esc(n.color)}" stroke="#475569" stroke-width="1.5" /><text x="10" y="20" font-family="system-ui,sans-serif" font-size="10" font-weight="700" fill="#334155">${esc(n.kind.toUpperCase())}</text><text x="10" y="42" font-family="system-ui,sans-serif" font-size="12" font-weight="600" fill="#0f172a">${esc(n.label.slice(0, 22))}</text></g>`;
+    }).join('');
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect width="100%" height="100%" fill="#0f172a" />${lines}${rects}</svg>`;
+  };
+
+  const handleExport = (fmt: 'svg' | 'png' | 'pdf') => {
+    const slug = (activeBoard?.title || 'mirro-board').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const svg = buildBoardSvg();
+    if (fmt === 'svg') {
+      const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
+      const a = document.createElement('a'); a.href = url; a.download = `${slug}.svg`; a.click();
+      URL.revokeObjectURL(url); showToast('Exported SVG');
+      return;
+    }
+    if (fmt === 'png') {
+      const img = new Image();
+      const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
+      img.onload = () => {
+        const cv = document.createElement('canvas'); cv.width = img.width; cv.height = img.height;
+        const ctx = cv.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+          const a = document.createElement('a'); a.href = cv.toDataURL('image/png'); a.download = `${slug}.png`; a.click();
+          showToast('Exported PNG');
+        }
+        URL.revokeObjectURL(url);
+      };
+      img.src = url;
+      return;
+    }
+    const w = window.open('', '_blank', 'width=960,height=700');
+    if (!w) { showToast('Allow popups to export PDF'); return; }
+    w.document.write(`<!doctype html><html><head><title>${activeBoard?.title || 'Mirro Board'}</title><style>body{margin:0;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh}svg{max-width:100%;height:auto}</style></head><body>${svg}<script>window.onload=function(){window.print();};</script></body></html>`);
+    w.document.close();
+    showToast('Opened PDF print dialog');
+  };
+
+  const applyTemplate = (tpl: 'retro' | 'journey') => {
+    if (!canEdit) return;
+    if (tpl === 'retro') {
+      const tNodes: CanvasNode[] = [
+        { id: uid('t'), kind: 'sticky', label: 'Went Well: CRDT Sync', x: 80, y: 90, color: '#dcfce7' },
+        { id: uid('t'), kind: 'sticky', label: 'Went Well: Fast Deploy', x: 80, y: 190, color: '#dcfce7' },
+        { id: uid('t'), kind: 'sticky', label: 'Improve: Cold Starts', x: 290, y: 90, color: '#fee2e2' },
+        { id: uid('t'), kind: 'sticky', label: 'Improve: Load Tests', x: 290, y: 190, color: '#fee2e2' },
+        { id: uid('t'), kind: 'sticky', label: 'Action: Add Caching', x: 500, y: 90, color: '#fef08a' },
+        { id: uid('t'), kind: 'sticky', label: 'Action: Monitor RTT', x: 500, y: 190, color: '#fef08a' },
+      ];
+      commitGraph([...nodes, ...tNodes], edges);
+      showToast('Added Retro template');
+    } else {
+      const ids = [uid('j'), uid('j'), uid('j'), uid('j')];
+      const tNodes: CanvasNode[] = [
+        { id: ids[0], kind: 'sticky', label: '1. Discover & Land', x: 70, y: 140, color: '#fef08a' },
+        { id: ids[1], kind: 'service', label: '2. Sign Up & Auth', x: 280, y: 140, color: '#dbeafe' },
+        { id: ids[2], kind: 'service', label: '3. Design on Canvas', x: 490, y: 140, color: '#dcfce7' },
+        { id: ids[3], kind: 'queue', label: '4. AI Review & Share', x: 700, y: 140, color: '#f3e8ff' },
+      ];
+      const tEdges: CanvasEdge[] = [
+        { id: uid('e'), from: ids[0], to: ids[1], label: 'next' },
+        { id: uid('e'), from: ids[1], to: ids[2], label: 'next' },
+        { id: uid('e'), from: ids[2], to: ids[3], label: 'next' },
+      ];
+      commitGraph([...nodes, ...tNodes], [...edges, ...tEdges]);
+      showToast('Added User Journey template');
+    }
+    setMobilePanel('none');
+  };
   const clampZoom = (z: number) => Math.min(1.75, Math.max(0.35, Number(z.toFixed(2))));
   const worldW = Math.max(2000, ...nodes.map((n) => n.x + 360));
   const worldH = Math.max(1400, ...nodes.map((n) => n.y + 260));
@@ -549,6 +636,21 @@ export default function App() {
               {(['sticky', 'service', 'db', 'cache', 'queue'] as const).map((kind) => (
                 <button key={kind} disabled={!canEdit} onClick={() => { addNode(kind); setMobilePanel('none'); }} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left capitalize">+ {kind}</button>
               ))}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-400">Templates</div>
+            <div className="grid grid-cols-2 gap-1.5 text-xs">
+              <button type="button" disabled={!canEdit} onClick={() => applyTemplate('retro')} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left">Retro</button>
+              <button type="button" disabled={!canEdit} onClick={() => applyTemplate('journey')} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left">User Journey</button>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-400">Export</div>
+            <div className="grid grid-cols-3 gap-1.5 text-xs">
+              <button type="button" onClick={() => handleExport('png')} className="rounded bg-slate-800 hover:bg-slate-700 py-1.5 text-center">PNG</button>
+              <button type="button" onClick={() => handleExport('svg')} className="rounded bg-slate-800 hover:bg-slate-700 py-1.5 text-center">SVG</button>
+              <button type="button" onClick={() => handleExport('pdf')} className="rounded bg-slate-800 hover:bg-slate-700 py-1.5 text-center">PDF</button>
             </div>
           </div>
           <div className="flex items-center gap-1.5">
