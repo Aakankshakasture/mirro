@@ -55,6 +55,8 @@ export default function App() {
   const undoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
   const redoRef = useRef<Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>>([]);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLElement | null>(null);
+  const [zoom, setZoom] = useState(1);
   const canEdit = boardRole === 'owner' || boardRole === 'editor';
   const canComment = canEdit || boardRole === 'commenter';
   const showToast = (m: string) => { setToast(m); window.setTimeout(() => setToast(''), 3000); };
@@ -216,7 +218,7 @@ export default function App() {
     if (connectFromId && connectFromId !== node.id && canEdit) { commitGraph(nodes, [...edges, { id: uid('e'), from: connectFromId, to: node.id, label: 'calls' }]); setConnectFromId(null); return; }
     setSelectedNodeId(node.id); if (!canEdit) return;
     const rect = canvasRef.current?.getBoundingClientRect(); if (!rect) return;
-    dragOffset.current = { dx: e.clientX - rect.left - node.x, dy: e.clientY - rect.top - node.y };
+    dragOffset.current = { dx: ((e.clientX - rect.left) / zoom) - node.x, dy: ((e.clientY - rect.top) / zoom) - node.y };
     setDraggingId(node.id);
   };
 
@@ -227,8 +229,8 @@ export default function App() {
     if (target && ydocRef.current) {
       ydocRef.current.getMap<CanvasNode>('nodes').set(draggingId, {
         ...target,
-        x: Math.max(16, Math.round(e.clientX - rect.left - dragOffset.current.dx)),
-        y: Math.max(16, Math.round(e.clientY - rect.top - dragOffset.current.dy)),
+        x: Math.max(16, Math.round(((e.clientX - rect.left) / zoom) - dragOffset.current.dx)),
+        y: Math.max(16, Math.round(((e.clientY - rect.top) / zoom) - dragOffset.current.dy)),
       });
     }
   };
@@ -298,6 +300,34 @@ export default function App() {
 
   const activeBoard = useMemo(() => boards.find((b) => b.id === activeBoardId) || null, [boards, activeBoardId]);
   const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedNodeId) || null, [nodes, selectedNodeId]);
+  const clampZoom = (z: number) => Math.min(1.75, Math.max(0.35, Number(z.toFixed(2))));
+  const worldW = Math.max(2000, ...nodes.map((n) => n.x + 360));
+  const worldH = Math.max(1400, ...nodes.map((n) => n.y + 260));
+  const handleFitView = () => {
+    const vp = viewportRef.current;
+    if (!vp || nodes.length === 0) { setZoom(1); return; }
+    const minX = Math.min(...nodes.map((n) => n.x));
+    const minY = Math.min(...nodes.map((n) => n.y));
+    const maxX = Math.max(...nodes.map((n) => n.x + 160));
+    const maxY = Math.max(...nodes.map((n) => n.y + 80));
+    const pad = 48;
+    const nextZoom = clampZoom(Math.min(1, vp.clientWidth / Math.max(200, maxX - minX + pad * 2), vp.clientHeight / Math.max(200, maxY - minY + pad * 2)));
+    setZoom(nextZoom);
+    requestAnimationFrame(() => vp.scrollTo({ left: Math.max(0, (minX - pad) * nextZoom), top: Math.max(0, (minY - pad) * nextZoom), behavior: 'smooth' }));
+  };
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setZoom((z) => clampZoom(z + (e.deltaY < 0 ? 0.1 : -0.1)));
+      }
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [token, user]);
 
   if (!token || !user) {
     return (
@@ -381,25 +411,37 @@ export default function App() {
             </div>
           )}
         </aside>
-        <main ref={canvasRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} onPointerCancel={handleCanvasPointerUp} className="flex-1 relative overflow-hidden touch-none select-none bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]">
+        <div className="flex-1 relative min-w-0 min-h-0 flex flex-col">
           <div className="md:hidden absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 text-[11px] bg-slate-900/90 border border-slate-800 rounded-md px-2 py-1 pointer-events-none">
             <Activity className="w-3 h-3 text-emerald-400" />
             <strong className={wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>{wsStatus}</strong>
           </div>
-          <svg className="absolute inset-0 w-full h-full pointer-events-none">
-            {edges.map((e) => {
-              const a = nodes.find((n) => n.id === e.from); const b = nodes.find((n) => n.id === e.to);
-              return a && b ? <line key={e.id} x1={a.x + 80} y1={a.y + 32} x2={b.x + 80} y2={b.y + 32} stroke="#64748b" strokeWidth={2} /> : null;
-            })}
-          </svg>
-          {nodes.map((node) => (
-            <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing touch-none select-none border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
-              <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
-              <div className="text-xs font-semibold break-words">{node.label}</div>
+          <main ref={viewportRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} onPointerCancel={handleCanvasPointerUp} className={`flex-1 relative overflow-auto select-none ${draggingId ? 'touch-none' : ''} bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]`}>
+            <div style={{ width: Math.round(worldW * zoom), height: Math.round(worldH * zoom), position: 'relative' }}>
+              <div ref={canvasRef} style={{ width: worldW, height: worldH, transform: `scale(${zoom})`, transformOrigin: '0 0' }} className="relative">
+                <svg className="absolute inset-0 w-full h-full pointer-events-none">
+                  {edges.map((e) => {
+                    const a = nodes.find((n) => n.id === e.from); const b = nodes.find((n) => n.id === e.to);
+                    return a && b ? <line key={e.id} x1={a.x + 80} y1={a.y + 32} x2={b.x + 80} y2={b.y + 32} stroke="#64748b" strokeWidth={2} /> : null;
+                  })}
+                </svg>
+                {nodes.map((node) => (
+                  <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing touch-none select-none border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
+                    <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
+                    <div className="text-xs font-semibold break-words">{node.label}</div>
+                  </div>
+                ))}
+              </div>
             </div>
-          ))}
-          {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-lg bg-slate-800 border border-slate-700 px-4 py-2 text-xs text-slate-100 shadow-lg flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-emerald-400" />{toast}</div>}
-        </main>
+          </main>
+          <div className="absolute bottom-3 right-3 z-10 flex items-center gap-1 rounded-lg bg-slate-900/95 border border-slate-700 p-1 text-xs shadow-lg">
+            <button type="button" onClick={() => setZoom((z) => clampZoom(z - 0.15))} className="px-2 py-1 rounded hover:bg-slate-800 text-slate-200 font-bold" title="Zoom out">-</button>
+            <button type="button" onClick={() => setZoom(1)} className="px-2 py-1 rounded hover:bg-slate-800 text-slate-300 min-w-[46px] text-center" title="Reset zoom">{Math.round(zoom * 100)}%</button>
+            <button type="button" onClick={() => setZoom((z) => clampZoom(z + 0.15))} className="px-2 py-1 rounded hover:bg-slate-800 text-slate-200 font-bold" title="Zoom in">+</button>
+            <button type="button" onClick={handleFitView} className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 font-medium" title="Fit diagram to screen">Fit</button>
+          </div>
+          {toast && <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-20 rounded-lg bg-slate-800 border border-slate-700 px-4 py-2 text-xs text-slate-100 shadow-lg flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-emerald-400" />{toast}</div>}
+        </div>
         <aside className={`${mobilePanel === 'right' ? 'flex fixed inset-y-0 top-14 right-0 z-30 shadow-2xl bg-slate-900' : 'hidden'} lg:static lg:flex lg:z-auto lg:shadow-none w-[min(20rem,88vw)] lg:w-80 border-l border-slate-800 lg:bg-slate-900/70 flex-col`}>
           <div className="grid grid-cols-3 border-b border-slate-800 text-xs">
             <button onClick={() => setTab('ai')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'ai' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><Bot className="w-3.5 h-3.5" /> AI</button>
