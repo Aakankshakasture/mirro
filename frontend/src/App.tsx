@@ -1,4 +1,4 @@
-﻿import * as encoding from 'lib0/encoding';
+import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -31,6 +31,8 @@ export default function App() {
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authStatus, setAuthStatus] = useState('');
   const [boards, setBoards] = useState<Board[]>([]); const [activeBoardId, setActiveBoardId] = useState('');
   const [boardRole, setBoardRole] = useState<Role>('owner');
   const [newBoardTitle, setNewBoardTitle] = useState(''); const [shareJoinInput, setShareJoinInput] = useState('');
@@ -56,14 +58,38 @@ export default function App() {
   const canComment = canEdit || boardRole === 'commenter';
   const showToast = (m: string) => { setToast(m); window.setTimeout(() => setToast(''), 3000); };
 
-  const apiFetch = async (path: string, init: RequestInit = {}) => {
+  const apiFetch = async (path: string, init: RequestInit = {}, onRetry?: (attempt: number) => void) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(init.headers as Record<string, string> | undefined) };
     if (token) headers.Authorization = `Bearer ${token}`;
-    const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, ''); const res = await fetch(`${apiBase}${path}`, { ...init, headers });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+    const delays = [3000, 5000, 7000, 8000, 10000];
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const res = await fetch(`${apiBase}${path}`, { ...init, headers });
+        if ([502, 503, 504].includes(res.status) && attempt < delays.length) {
+          onRetry?.(attempt + 1);
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return data;
+      } catch (err) {
+        if (err instanceof TypeError && attempt < delays.length) {
+          onRetry?.(attempt + 1);
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Server is still waking up. Please try again in a few seconds.');
   };
+
+  useEffect(() => {
+    const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+    fetch(`${apiBase}/health`).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -209,13 +235,21 @@ export default function App() {
   const handleCanvasPointerUp = () => { if (draggingId) { undoRef.current.push({ nodes: [...nodes], edges: [...edges] }); setDraggingId(null); } };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault(); setAuthError('');
+    e.preventDefault();
+    if (authBusy) return;
+    setAuthError(''); setAuthStatus(''); setAuthBusy(true);
     try {
-      const data = await apiFetch(authMode === 'login' ? '/auth/login' : '/auth/register', {
-        method: 'POST', body: JSON.stringify(authMode === 'login' ? { email, password } : { email, name: name || 'Engineer', password }),
-      });
+      const data = await apiFetch(
+        authMode === 'login' ? '/auth/login' : '/auth/register',
+        { method: 'POST', body: JSON.stringify(authMode === 'login' ? { email, password } : { email, name: name || 'Engineer', password }) },
+        (attempt) => setAuthStatus(`Waking Render server... retrying (${attempt}/5)`),
+      );
       localStorage.setItem(TOKEN_KEY, data.token); setToken(data.token); setUser(data.user);
-    } catch (err) { setAuthError(String(err)); }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAuthBusy(false); setAuthStatus('');
+    }
   };
 
   const handleCreateBoard = async () => {
@@ -278,8 +312,9 @@ export default function App() {
           {authMode === 'register' && <input type="text" placeholder="Full name" value={name} onChange={(e) => setName(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />}
           <input type="email" placeholder="Email address" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />
           <input type="password" placeholder="Password (min 6 chars)" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm" required />
+          {authStatus && <p className="text-xs text-amber-400">{authStatus}</p>}
           {authError && <p className="text-xs text-rose-400">{authError}</p>}
-          <button type="submit" className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 py-2 text-sm font-medium">{authMode === 'login' ? 'Sign In' : 'Create Account'}</button>
+          <button type="submit" disabled={authBusy} className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed py-2 text-sm font-medium">{authBusy ? (authStatus ? 'Waking server...' : 'Signing in...') : (authMode === 'login' ? 'Sign In' : 'Create Account')}</button>
         </form>
       </div>
     );
