@@ -543,8 +543,73 @@ export default function App() {
     setMobilePanel('none');
   };
   const clampZoom = (z: number) => Math.min(1.75, Math.max(0.35, Number(z.toFixed(2))));
-  const worldW = Math.max(2000, ...nodes.map((n) => n.x + 360));
-  const worldH = Math.max(1400, ...nodes.map((n) => n.y + 260));
+  const { worldW, worldH } = useMemo(() => {
+    let maxW = 2000;
+    let maxH = 1400;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.x + 360 > maxW) maxW = n.x + 360;
+      if (n.y + 260 > maxH) maxH = n.y + 260;
+    }
+    return { worldW: maxW, worldH: maxH };
+  }, [nodes]);
+
+  const [vpBox, setVpBox] = useState({ left: 0, top: 0, width: 1600, height: 1000 });
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    let raf = 0;
+    const syncBox = () => {
+      raf = 0;
+      setVpBox({ left: vp.scrollLeft, top: vp.scrollTop, width: vp.clientWidth || 1600, height: vp.clientHeight || 1000 });
+    };
+    const onScrollOrResize = () => { if (!raf) raf = requestAnimationFrame(syncBox); };
+    syncBox();
+    vp.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      vp.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [token, user, activeBoardId]);
+
+  const nodeById = useMemo(() => {
+    const m = new Map<string, CanvasNode>();
+    for (let i = 0; i < nodes.length; i++) m.set(nodes[i].id, nodes[i]);
+    return m;
+  }, [nodes]);
+
+  const visibleNodes = useMemo(() => {
+    if (nodes.length < 100) return nodes;
+    const pad = 300;
+    const minX = vpBox.left / zoom - pad;
+    const minY = vpBox.top / zoom - pad;
+    const maxX = (vpBox.left + vpBox.width) / zoom + pad;
+    const maxY = (vpBox.top + vpBox.height) / zoom + pad;
+    return nodes.filter((n) => n.id === selectedNodeId || n.id === draggingId || (n.x + 180 >= minX && n.x <= maxX && n.y + 100 >= minY && n.y <= maxY));
+  }, [nodes, vpBox, zoom, selectedNodeId, draggingId]);
+
+  const visibleEdges = useMemo(() => {
+    const pad = 300;
+    const minX = vpBox.left / zoom - pad;
+    const minY = vpBox.top / zoom - pad;
+    const maxX = (vpBox.left + vpBox.width) / zoom + pad;
+    const maxY = (vpBox.top + vpBox.height) / zoom + pad;
+    const cull = edges.length >= 100;
+    const out: Array<{ id: string; x1: number; y1: number; x2: number; y2: number }> = [];
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const a = nodeById.get(e.from);
+      const b = nodeById.get(e.to);
+      if (!a || !b) continue;
+      if (cull) {
+        if (Math.max(a.x, b.x) + 160 < minX || Math.min(a.x, b.x) > maxX || Math.max(a.y, b.y) + 80 < minY || Math.min(a.y, b.y) > maxY) continue;
+      }
+      out.push({ id: e.id, x1: a.x + 80, y1: a.y + 32, x2: b.x + 80, y2: b.y + 32 });
+    }
+    return out;
+  }, [edges, nodeById, vpBox, zoom]);
   const handleFitView = () => {
     const vp = viewportRef.current;
     if (!vp || nodes.length === 0) { setZoom(1); return; }
@@ -677,12 +742,11 @@ export default function App() {
             <div style={{ width: Math.round(worldW * zoom), height: Math.round(worldH * zoom), position: 'relative' }}>
               <div ref={canvasRef} style={{ width: worldW, height: worldH, transform: `scale(${zoom})`, transformOrigin: '0 0' }} className="relative">
                 <svg className="absolute inset-0 w-full h-full pointer-events-none">
-                  {edges.map((e) => {
-                    const a = nodes.find((n) => n.id === e.from); const b = nodes.find((n) => n.id === e.to);
-                    return a && b ? <line key={e.id} x1={a.x + 80} y1={a.y + 32} x2={b.x + 80} y2={b.y + 32} stroke="#64748b" strokeWidth={2} /> : null;
-                  })}
+                  {visibleEdges.map((e) => (
+                    <line key={e.id} x1={e.x1} y1={e.y1} x2={e.x2} y2={e.y2} stroke="#64748b" strokeWidth={2} />
+                  ))}
                 </svg>
-                {nodes.map((node) => (
+                {visibleNodes.map((node) => (
                   <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing touch-none select-none border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
                     <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
                     <div className="text-xs font-semibold break-words">{node.label}</div>
