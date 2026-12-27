@@ -33,6 +33,7 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authStatus, setAuthStatus] = useState('');
+  const [mobilePanel, setMobilePanel] = useState<'none' | 'tools' | 'right'>('none');
   const [boards, setBoards] = useState<Board[]>([]); const [activeBoardId, setActiveBoardId] = useState('');
   const [boardRole, setBoardRole] = useState<Role>('owner');
   const [newBoardTitle, setNewBoardTitle] = useState(''); const [shareJoinInput, setShareJoinInput] = useState('');
@@ -321,28 +322,31 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-slate-950 text-slate-100">
-      <header className="h-14 border-b border-slate-800 bg-slate-900 px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+    <div className="h-[100dvh] w-screen overflow-hidden flex flex-col bg-slate-950 text-slate-100">
+      <header className="h-14 border-b border-slate-800 bg-slate-900 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <button type="button" onClick={() => setMobilePanel((p) => (p === 'tools' ? 'none' : 'tools'))} className={`lg:hidden p-1.5 rounded-md border ${mobilePanel === 'tools' ? 'bg-indigo-600 border-indigo-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200'}`} title="Toggle tools"><FolderKanban className="w-4 h-4" /></button>
           <span className="font-bold text-indigo-400 tracking-tight">MIRRO</span>
-          <select value={activeBoardId} onChange={(e) => setActiveBoardId(e.target.value)} className="rounded-md bg-slate-800 border border-slate-700 px-2.5 py-1 text-sm max-w-[220px]">
+          <select value={activeBoardId} onChange={(e) => setActiveBoardId(e.target.value)} className="rounded-md bg-slate-800 border border-slate-700 px-2 sm:px-2.5 py-1 text-sm max-w-[115px] sm:max-w-[220px]">
             {boards.map((b) => <option key={b.id} value={b.id}>{b.title}</option>)}
           </select>
-          <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{boardRole}</span>
+          <span className="hidden sm:inline-block text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{boardRole}</span>
         </div>
         <div className="hidden md:flex items-center gap-3 text-xs bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5">
           <span className="flex items-center gap-1.5"><Activity className="w-3.5 h-3.5 text-emerald-400" />WS: <strong className={wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>{wsStatus}</strong></span>
           <span className="text-slate-600">|</span><span>RTT: {rttMs !== null ? `${rttMs}ms` : '--'}</span>
-          <span className="text-slate-600">|</span><span>Nodes: {nodes.length} · Edges: {edges.length}</span>
+          <span className="text-slate-600">|</span><span>Nodes: {nodes.length} &middot; Edges: {edges.length}</span>
         </div>
-        <div className="flex items-center gap-2">
-          {activeBoard && <button onClick={() => { navigator.clipboard?.writeText(activeBoard.share_token || ''); showToast('Share token copied'); }} className="flex items-center gap-1 text-xs bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 rounded-md"><Share2 className="w-3.5 h-3.5" /> Share</button>}
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          {activeBoard && <button onClick={() => { navigator.clipboard?.writeText(activeBoard.share_token || ''); showToast('Share token copied'); }} className="flex items-center gap-1 text-xs bg-slate-800 hover:bg-slate-700 px-2 sm:px-2.5 py-1.5 rounded-md"><Share2 className="w-3.5 h-3.5" /><span className="hidden sm:inline"> Share</span></button>}
+          <button type="button" onClick={() => setMobilePanel((p) => (p === 'right' ? 'none' : 'right'))} className={`lg:hidden flex items-center gap-1 text-xs px-2 py-1.5 rounded-md border ${mobilePanel === 'right' ? 'bg-indigo-600 border-indigo-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200'}`} title="Toggle AI and Notes"><Bot className="w-3.5 h-3.5" /><span className="hidden xs:inline">AI</span></button>
           <span className="text-xs text-slate-300 hidden sm:inline">{user.name}</span>
           <button onClick={() => { localStorage.removeItem(TOKEN_KEY); setToken(''); setUser(null); }} className="p-1.5 rounded-md hover:bg-slate-800 text-slate-400" title="Sign out"><LogOut className="w-4 h-4" /></button>
         </div>
       </header>
-      <div className="flex-1 flex min-h-0">
-        <aside className="w-60 border-r border-slate-800 bg-slate-900/70 p-3 flex flex-col gap-4 overflow-y-auto">
+      <div className="flex-1 flex min-h-0 relative">
+        {mobilePanel !== 'none' && <div onClick={() => setMobilePanel('none')} className="fixed inset-0 top-14 bg-slate-950/60 z-20 lg:hidden" />}
+        <aside className={`${mobilePanel === 'tools' ? 'flex fixed inset-y-0 top-14 left-0 z-30 shadow-2xl bg-slate-900' : 'hidden'} lg:static lg:flex lg:z-auto lg:shadow-none w-64 lg:w-60 border-r border-slate-800 lg:bg-slate-900/70 p-3 flex-col gap-4 overflow-y-auto`}>
           <div className="space-y-2">
             <div className="text-xs font-semibold text-slate-400 flex items-center gap-1.5"><FolderKanban className="w-3.5 h-3.5" /> New Board</div>
             <div className="flex gap-1.5">
@@ -358,7 +362,7 @@ export default function App() {
             <div className="text-xs font-semibold text-slate-400">Canvas Blocks</div>
             <div className="grid grid-cols-2 gap-1.5 text-xs">
               {(['sticky', 'service', 'db', 'cache', 'queue'] as const).map((kind) => (
-                <button key={kind} disabled={!canEdit} onClick={() => addNode(kind)} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left capitalize">+ {kind}</button>
+                <button key={kind} disabled={!canEdit} onClick={() => { addNode(kind); setMobilePanel('none'); }} className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-2 py-1.5 text-left capitalize">+ {kind}</button>
               ))}
             </div>
           </div>
@@ -377,7 +381,11 @@ export default function App() {
             </div>
           )}
         </aside>
-        <main ref={canvasRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} className="flex-1 relative overflow-hidden bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]">
+        <main ref={canvasRef} onPointerMove={handleCanvasPointerMove} onPointerUp={handleCanvasPointerUp} onPointerCancel={handleCanvasPointerUp} className="flex-1 relative overflow-hidden touch-none select-none bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:20px_20px]">
+          <div className="md:hidden absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 text-[11px] bg-slate-900/90 border border-slate-800 rounded-md px-2 py-1 pointer-events-none">
+            <Activity className="w-3 h-3 text-emerald-400" />
+            <strong className={wsStatus === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>{wsStatus}</strong>
+          </div>
           <svg className="absolute inset-0 w-full h-full pointer-events-none">
             {edges.map((e) => {
               const a = nodes.find((n) => n.id === e.from); const b = nodes.find((n) => n.id === e.to);
@@ -385,14 +393,14 @@ export default function App() {
             })}
           </svg>
           {nodes.map((node) => (
-            <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
+            <div key={node.id} onPointerDown={(e) => handleNodePointerDown(e, node)} style={{ transform: `translate(${node.x}px, ${node.y}px)`, backgroundColor: node.color }} className={`absolute top-0 left-0 w-40 min-h-[64px] rounded-xl p-2.5 text-slate-900 shadow-lg cursor-grab active:cursor-grabbing touch-none select-none border-2 ${selectedNodeId === node.id ? 'border-indigo-500' : 'border-transparent'}`}>
               <div className="text-[10px] font-bold uppercase opacity-70">{node.kind}</div>
               <div className="text-xs font-semibold break-words">{node.label}</div>
             </div>
           ))}
           {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-lg bg-slate-800 border border-slate-700 px-4 py-2 text-xs text-slate-100 shadow-lg flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-emerald-400" />{toast}</div>}
         </main>
-        <aside className="w-80 border-l border-slate-800 bg-slate-900/70 flex flex-col">
+        <aside className={`${mobilePanel === 'right' ? 'flex fixed inset-y-0 top-14 right-0 z-30 shadow-2xl bg-slate-900' : 'hidden'} lg:static lg:flex lg:z-auto lg:shadow-none w-[min(20rem,88vw)] lg:w-80 border-l border-slate-800 lg:bg-slate-900/70 flex-col`}>
           <div className="grid grid-cols-3 border-b border-slate-800 text-xs">
             <button onClick={() => setTab('ai')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'ai' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><Bot className="w-3.5 h-3.5" /> AI</button>
             <button onClick={() => setTab('comments')} className={`py-2.5 flex items-center justify-center gap-1 ${tab === 'comments' ? 'bg-slate-800 text-indigo-400 font-semibold' : 'text-slate-400'}`}><MessageSquare className="w-3.5 h-3.5" /> Notes ({comments.length})</button>
